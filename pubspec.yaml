@@ -1,0 +1,34 @@
+name: drive_light
+description: "Flutter controller for QStar~ car headlight / DRL strips (Drive Light replacement)."
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+  flutter: ">=3.27.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Cross-platform BLE (GATT) — equivalent of the FastBle library the
+  # original Android app used. Works on Android head units (API 21+),
+  # phones, iOS, etc.
+  flutter_blue_plus: ^1.32.12
+
+  # AES/ECB used by the device's connect handshake (challenge-response).
+  pointycastle: ^3.9.1
+
+  # Runtime BLE + location permissions (needed on Android 6–11 to scan,
+  # and Android 12+ for BLUETOOTH_SCAN / BLUETOOTH_CONNECT).
+  permission_handler: ^11.3.1
+
+  cupertino_icons: ^1.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
