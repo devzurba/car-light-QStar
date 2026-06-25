@@ -5,6 +5,7 @@ import '../ble/ble_manager.dart';
 import '../theme.dart';
 import '../models/light_device.dart';
 import 'control_screen.dart';
+import 'settings_screen.dart';
 
 class ScanScreen extends StatefulWidget {
   const ScanScreen({super.key});
@@ -37,6 +38,13 @@ class _ScanScreenState extends State<ScanScreen> {
               icon: const Icon(Icons.tune, color: AppTheme.amber),
               label: const Text('Control', style: TextStyle(color: AppTheme.amber)),
             ),
+          IconButton(
+            icon: const Icon(Icons.settings_outlined),
+            tooltip: 'Settings',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const SettingsScreen()),
+            ),
+          ),
         ],
       ),
       body: ListenableBuilder(

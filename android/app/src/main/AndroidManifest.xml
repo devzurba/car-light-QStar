@@ -2,16 +2,10 @@
 
     <!-- ============================================================== -->
     <!--  Bluetooth LE permissions                                       -->
-    <!--  Android 12+ (API 31+) uses the new BLUETOOTH_SCAN / _CONNECT.  -->
-    <!--  Older head units (API 21–30) need legacy BLUETOOTH + location. -->
     <!-- ============================================================== -->
-
-    <!-- Android 12+ -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-
-    <!-- Android 11 and below -->
     <uses-permission android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
@@ -21,9 +15,21 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"
         android:maxSdkVersion="30" />
 
-    <!-- Many car head units have BLE but report it oddly; keep this non-required. -->
     <uses-feature android:name="android.hardware.bluetooth_le"
         android:required="false" />
+
+    <!-- ============================================================== -->
+    <!--  Foreground service permissions                                 -->
+    <!-- ============================================================== -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Android 14+: specify the service type -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Android 13+: show notifications -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Boot auto-launch -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Keep CPU on for heartbeat -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:label="Drive Light"
@@ -46,6 +52,31 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- flutter_foreground_task foreground service -->
+        <service
+            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
+            android:foregroundServiceType="connectedDevice"
+            android:exported="false" />
+
+        <!-- Auto-launch on boot (reads flutter.auto_launch from SharedPreferences) -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- flutter_foreground_task boot receiver (restarts background task) -->
+        <receiver
+            android:name="com.pravera.flutter_foreground_task.receiver.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
