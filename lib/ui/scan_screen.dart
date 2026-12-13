@@ -23,6 +23,10 @@ class _ScanScreenState extends State<ScanScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _ble.startScan());
   }
 
+  void _openControl() => Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const ControlScreen()),
+      );
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -30,14 +34,19 @@ class _ScanScreenState extends State<ScanScreen> {
         title: const Text('Drive Light',
             style: TextStyle(fontWeight: FontWeight.w700, letterSpacing: 0.5)),
         actions: [
-          if (_ble.hasConnection)
-            TextButton.icon(
-              onPressed: () => Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => const ControlScreen()),
-              ),
-              icon: const Icon(Icons.tune, color: AppTheme.amber),
-              label: const Text('Control', style: TextStyle(color: AppTheme.amber)),
-            ),
+          // Must rebuild on BLE changes: lights can auto-connect in the
+          // background and the button has to appear without a manual reconnect.
+          ListenableBuilder(
+            listenable: _ble,
+            builder: (context, _) => _ble.hasConnection
+                ? TextButton.icon(
+                    onPressed: _openControl,
+                    icon: const Icon(Icons.tune, color: AppTheme.amber),
+                    label: const Text('Control',
+                        style: TextStyle(color: AppTheme.amber)),
+                  )
+                : const SizedBox.shrink(),
+          ),
           IconButton(
             icon: const Icon(Icons.settings_outlined),
             tooltip: 'Settings',
@@ -189,6 +198,7 @@ class _ScanScreenState extends State<ScanScreen> {
         side: const BorderSide(color: AppTheme.hairline),
       ),
       child: ListTile(
+        onTap: _openControl,
         leading: ValueListenableBuilder<bool>(
           valueListenable: d.authenticated,
           builder: (_, ok, __) => Icon(

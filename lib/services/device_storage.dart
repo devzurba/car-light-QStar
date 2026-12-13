@@ -1,6 +1,9 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/light_group.dart';
+
 class DeviceStorage {
+  static const _groupsKey      = 'light_groups';
   static const _savedIdsKey    = 'saved_device_ids';
   static const _autoLaunchKey  = 'auto_launch';
   static const _amberKey       = 'last_amber';
@@ -28,6 +31,21 @@ class DeviceStorage {
     final ids = prefs.getStringList(_savedIdsKey) ?? [];
     ids.remove(id);
     await prefs.setStringList(_savedIdsKey, ids);
+  }
+
+  // ── Groups ─────────────────────────────────────────────────────────────────
+  static Future<List<LightGroup>> loadGroups() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_groupsKey) ?? [])
+        .map(LightGroup.tryDecode)
+        .whereType<LightGroup>()
+        .toList();
+  }
+
+  static Future<void> saveGroups(List<LightGroup> groups) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+        _groupsKey, groups.map((g) => g.encode()).toList());
   }
 
   // ── Settings ───────────────────────────────────────────────────────────────
