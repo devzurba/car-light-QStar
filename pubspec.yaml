@@ -25,6 +25,12 @@ dependencies:
 
   cupertino_icons: ^1.0.8
 
+  # Persist saved devices, auto-launch flag and last light state across restarts.
+  shared_preferences: ^2.3.0
+
+  # Android foreground service + notification action buttons.
+  flutter_foreground_task: ^8.14.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

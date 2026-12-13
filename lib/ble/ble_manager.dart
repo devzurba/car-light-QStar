@@ -6,6 +6,8 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../ble/drive_light_protocol.dart';
 import '../models/light_device.dart';
+import '../models/light_group.dart';
+import '../services/device_storage.dart';
 
 enum SequenceEffect { chase, dance, breathe, wave }
 
@@ -34,26 +36,105 @@ class BleManager extends ChangeNotifier {
   int effect = 0;
   bool flowOn = false;
 
-  // ── Target selection (null = broadcast to all) ─────────────────────────────
+  // ── Target selection ───────────────────────────────────────────────────────
+  // Exactly one of: a single device, a group (pair), or neither (= all lights).
   DriveLightDevice? _targetDevice;
+  LightGroup? _targetGroup;
   DriveLightDevice? get targetDevice => _targetDevice;
+  LightGroup? get targetGroup => _targetGroup;
 
   void setTarget(DriveLightDevice? device) {
     _targetDevice = device;
+    _targetGroup = null;
     notifyListeners();
   }
 
-  /// Returns the control state for the active target (single device or "both").
-  int get currentAmber => _targetDevice?.amber ?? amber;
-  int get currentBrightness => _targetDevice?.brightness ?? brightness;
-  int get currentEffect => _targetDevice?.effect ?? effect;
-  bool get currentMasterOn => _targetDevice?.masterOn ?? masterOn;
-  bool get currentFlowOn => _targetDevice?.flowOn ?? flowOn;
+  void setTargetGroup(LightGroup? group) {
+    _targetGroup = group;
+    _targetDevice = null;
+    notifyListeners();
+  }
+
+  bool get _scoped => _targetDevice != null || _targetGroup != null;
+
+  /// Connected lights the current commands apply to.
+  List<DriveLightDevice> get _targets {
+    final d = _targetDevice;
+    if (d != null) return [d];
+    return groupMembers(_targetGroup) ?? connected.values.toList();
+  }
+
+  /// Connected members of [group] (null when [group] is null).
+  List<DriveLightDevice>? groupMembers(LightGroup? group) => group == null
+      ? null
+      : [for (final id in group.deviceIds) if (connected[id] != null) connected[id]!];
+
+  /// Whose values the UI shows for the active target.
+  DriveLightDevice? get _stateSource {
+    final d = _targetDevice;
+    if (d != null) return d;
+    final m = groupMembers(_targetGroup);
+    return (m == null || m.isEmpty) ? null : m.first;
+  }
+
+  int get currentAmber => _stateSource?.amber ?? amber;
+  int get currentBrightness => _stateSource?.brightness ?? brightness;
+  int get currentEffect => _stateSource?.effect ?? effect;
+  bool get currentMasterOn => _stateSource?.masterOn ?? masterOn;
+  bool get currentFlowOn => _stateSource?.flowOn ?? flowOn;
+
+  // ── Groups ─────────────────────────────────────────────────────────────────
+  List<LightGroup> groups = [];
+
+  LightGroup? groupOf(String deviceId) {
+    for (final g in groups) {
+      if (g.deviceIds.contains(deviceId)) return g;
+    }
+    return null;
+  }
+
+  Future<void> saveGroup({
+    String? id,
+    required String name,
+    required List<String> deviceIds,
+  }) async {
+    final ids = deviceIds.take(LightGroup.maxMembers).toList();
+    // A light belongs to at most one group.
+    for (final g in groups) {
+      if (g.id != id) g.deviceIds.removeWhere(ids.contains);
+    }
+    groups.removeWhere((g) => g.deviceIds.isEmpty);
+    final existing = groups.where((g) => g.id == id).firstOrNull;
+    if (existing != null) {
+      existing.name = name;
+      existing.deviceIds = ids;
+    } else {
+      groups.add(LightGroup(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        name: name,
+        deviceIds: ids,
+      ));
+    }
+    notifyListeners();
+    await DeviceStorage.saveGroups(groups);
+  }
+
+  Future<void> deleteGroup(LightGroup group) async {
+    groups.removeWhere((g) => g.id == group.id);
+    if (_targetGroup?.id == group.id) _targetGroup = null;
+    notifyListeners();
+    await DeviceStorage.saveGroups(groups);
+  }
 
   // ── Sequence effects ───────────────────────────────────────────────────────
   SequenceEffect? activeSequence;
   int _seqStep = 0;
   Timer? _seqTimer;
+
+  // ── Saved devices + heartbeat ──────────────────────────────────────────────
+  List<String> savedDeviceIds = [];
+  Timer? _heartbeat;
+  Timer? _autoScanTimer;
 
   StreamSubscription<BluetoothAdapterState>? _adapterSub;
   StreamSubscription<List<ScanResult>>? _scanSub;
@@ -67,6 +148,15 @@ class BleManager extends ChangeNotifier {
   Future<void> init() async {
     if (await FlutterBluePlus.isSupported == false) return;
 
+    // Restore last persisted state and saved device list.
+    savedDeviceIds = await DeviceStorage.loadSavedIds();
+    groups = await DeviceStorage.loadGroups();
+    final last = await DeviceStorage.loadLastState();
+    amber      = last.amber;
+    brightness = last.brightness;
+    effect     = last.effect;
+    masterOn   = last.masterOn;
+
     _adapterSub = FlutterBluePlus.adapterState.listen((s) {
       adapterState = s;
       notifyListeners();
@@ -74,6 +164,7 @@ class BleManager extends ChangeNotifier {
     _isScanningSub = FlutterBluePlus.isScanning.listen((v) {
       isScanning = v;
       notifyListeners();
+      if (!v) _scheduleAutoScan(); // scan ended — retry in 10 s if needed
     });
     _scanSub = FlutterBluePlus.onScanResults.listen((results) {
       var changed = false;
@@ -84,10 +175,19 @@ class BleManager extends ChangeNotifier {
         if (n.contains(DriveLightProtocol.nameFilter)) {
           scanResults[r.device.remoteId.str] = r;
           changed = true;
+          // Auto-connect to previously saved devices.
+          final id = r.device.remoteId.str;
+          if (savedDeviceIds.contains(id) && !connected.containsKey(id)) {
+            unawaited(connect(r.device));
+          }
         }
       }
       if (changed) notifyListeners();
     }, onError: (e) => debugPrint('scan error: $e'));
+
+    // Heartbeat: resend current state every minute to keep devices in sync,
+    // and persist the state so it survives app restarts.
+    _heartbeat = Timer.periodic(const Duration(minutes: 1), (_) => _onHeartbeat());
   }
 
   // ── Permissions ────────────────────────────────────────────────────────────
@@ -146,8 +246,38 @@ class BleManager extends ChangeNotifier {
         if (connected.isEmpty) stopSequence();
         light.dispose();
         notifyListeners();
+        // Saved device dropped — start scanning again to reconnect.
+        if (savedDeviceIds.contains(id)) _scheduleAutoScan();
       });
       await light.bind();
+      // Persist so it auto-connects next launch.
+      if (!savedDeviceIds.contains(id)) {
+        savedDeviceIds = [...savedDeviceIds, id];
+        unawaited(DeviceStorage.saveDeviceId(id));
+      }
+      // Restore last persisted state once the handshake completes.
+      // The handshake reply arrives asynchronously via notify, so we watch
+      // the authenticated notifier and push commands 400 ms after it fires
+      // (giving the device time to finish processing queryState/queryExtra).
+      late final VoidCallback authWatcher;
+      authWatcher = () {
+        if (!light.authenticated.value) return;
+        light.authenticated.removeListener(authWatcher);
+        Future.delayed(const Duration(milliseconds: 400), () {
+          if (!connected.containsKey(id) || !light.isReady) return;
+          light.masterOn   = masterOn;
+          light.amber      = amber;
+          light.brightness = brightness;
+          light.effect     = effect;
+          light.send(DriveLightProtocol.power(masterOn));
+          light.send(DriveLightProtocol.colorBrightness(
+            amber: amber, brightness: brightness, effect: effect,
+          ));
+          notifyListeners();
+        });
+      };
+      light.authenticated.addListener(authWatcher);
+      if (light.authenticated.value) authWatcher();
     } catch (e) {
       debugPrint('connect failed: $e');
       connected.remove(id);
@@ -175,22 +305,27 @@ class BleManager extends ChangeNotifier {
   }
 
   void _sendToTarget(Uint8List bytes) {
-    final target = _targetDevice;
-    if (target == null) {
+    if (!_scoped) {
       _broadcast(bytes);
-    } else if (target.isReady) {
-      target.send(bytes);
+      return;
+    }
+    for (final d in _targets) {
+      if (d.isReady) d.send(bytes);
     }
   }
 
   // ── Control API ────────────────────────────────────────────────────────────
-  void setPower(bool on) {
-    final target = _targetDevice;
-    if (target != null) {
-      target.masterOn = on;
-    } else {
-      masterOn = on;
+  /// Applies [change] to the shared "all" state (when nothing is targeted)
+  /// and to every light it covers, so per-light state never goes stale.
+  void _apply(void Function(DriveLightDevice d) change, void Function() shared) {
+    if (!_scoped) shared();
+    for (final d in _targets) {
+      change(d);
     }
+  }
+
+  void setPower(bool on) {
+    _apply((d) => d.masterOn = on, () => masterOn = on);
     _sendToTarget(DriveLightProtocol.power(on));
     notifyListeners();
   }
@@ -208,75 +343,116 @@ class BleManager extends ChangeNotifier {
 
   void _flushColor() {
     _colorDirty = false;
-    final target = _targetDevice;
-    _sendToTarget(DriveLightProtocol.colorBrightness(
-      amber: target?.amber ?? amber,
-      brightness: target?.brightness ?? brightness,
-      effect: target?.effect ?? effect,
-    ));
+    if (!_scoped) {
+      _broadcast(DriveLightProtocol.colorBrightness(
+          amber: amber, brightness: brightness, effect: effect));
+      return;
+    }
+    for (final d in _targets) {
+      if (!d.isReady) continue;
+      d.send(DriveLightProtocol.colorBrightness(
+        amber: d.amber, brightness: d.brightness, effect: d.effect,
+      ));
+    }
   }
 
   void setAmber(int value, {bool immediate = false}) {
-    final target = _targetDevice;
-    if (target != null) {
-      target.amber = value.clamp(0, 100);
-    } else {
-      amber = value.clamp(0, 100);
-    }
+    final v = value.clamp(0, 100);
+    _apply((d) => d.amber = v, () => amber = v);
     notifyListeners();
     pushColor(immediate: immediate);
   }
 
   void setBrightness(int value, {bool immediate = false}) {
-    final target = _targetDevice;
-    if (target != null) {
-      target.brightness = value.clamp(5, 100);
-    } else {
-      brightness = value.clamp(5, 100);
-    }
+    final v = value.clamp(5, 100);
+    _apply((d) => d.brightness = v, () => brightness = v);
     notifyListeners();
     pushColor(immediate: immediate);
   }
 
   void setEffect(int value) {
-    final target = _targetDevice;
-    if (target != null) {
-      target.effect = value;
-    } else {
-      effect = value;
-    }
+    _apply((d) => d.effect = value, () => effect = value);
     notifyListeners();
     pushColor(immediate: true);
   }
 
   void applyPreset({required int amber, int? brightness, int effect = 0}) {
-    final target = _targetDevice;
-    if (target != null) {
-      target.amber = amber.clamp(0, 100);
-      if (brightness != null) target.brightness = brightness.clamp(5, 100);
-      target.effect = effect;
-    } else {
-      this.amber = amber.clamp(0, 100);
-      if (brightness != null) this.brightness = brightness.clamp(5, 100);
+    final a = amber.clamp(0, 100);
+    final b = brightness?.clamp(5, 100);
+    _apply((d) {
+      d.amber = a;
+      if (b != null) d.brightness = b;
+      d.effect = effect;
+    }, () {
+      this.amber = a;
+      if (b != null) this.brightness = b;
       this.effect = effect;
-    }
+    });
     notifyListeners();
     pushColor(immediate: true);
   }
 
   void setFlow(bool on) {
-    final target = _targetDevice;
-    if (target != null) {
-      target.flowOn = on;
-    } else {
-      flowOn = on;
-    }
+    _apply((d) => d.flowOn = on, () => flowOn = on);
     _sendToTarget(DriveLightProtocol.flow(on));
     notifyListeners();
   }
 
   void setTimer(int minutes) =>
       _sendToTarget(DriveLightProtocol.timerMinutes(minutes));
+
+  // ── Saved devices ──────────────────────────────────────────────────────────
+  Future<void> forgetDevice(String id) async {
+    savedDeviceIds = List.from(savedDeviceIds)..remove(id);
+    await DeviceStorage.removeDeviceId(id);
+    _scheduleAutoScan();
+    notifyListeners();
+  }
+
+  // ── Auto-reconnect scan loop ───────────────────────────────────────────────
+  // Called whenever a scan ends. If any saved device is still unconnected,
+  // schedules a fresh scan 10 s later so we keep trying indefinitely.
+  bool get _hasUnconnectedSaved =>
+      savedDeviceIds.any((id) => !connected.containsKey(id));
+
+  void _scheduleAutoScan() {
+    _autoScanTimer?.cancel();
+    _autoScanTimer = null;
+    if (!_hasUnconnectedSaved) return;
+    _autoScanTimer = Timer(const Duration(seconds: 10), () async {
+      if (_hasUnconnectedSaved && !isScanning) await startScan();
+    });
+  }
+
+  // ── Heartbeat ──────────────────────────────────────────────────────────────
+  void _onHeartbeat() {
+    if (connected.isEmpty) return;
+
+    // Resend power + colour to every connected device to keep them in sync.
+    for (final d in connected.values) {
+      if (!d.isReady) continue;
+      d.send(DriveLightProtocol.power(d.masterOn));
+      d.send(DriveLightProtocol.colorBrightness(
+        amber: d.amber, brightness: d.brightness, effect: d.effect,
+      ));
+    }
+    // Also resend the "both" shared state if a sequence isn't running
+    // (sequences manage their own output).
+    if (activeSequence == null) {
+      _broadcast(DriveLightProtocol.power(masterOn));
+      _broadcast(DriveLightProtocol.colorBrightness(
+        amber: amber, brightness: brightness, effect: effect,
+      ));
+    }
+
+    // Persist current "both" state so it survives restarts.
+    unawaited(DeviceStorage.saveLastState(
+      amber: amber,
+      brightness: brightness,
+      effect: effect,
+      masterOn: masterOn,
+    ));
+  }
 
   // ── Sequence effect engine ─────────────────────────────────────────────────
 
@@ -394,6 +570,9 @@ class BleManager extends ChangeNotifier {
     _scanSub?.cancel();
     _isScanningSub?.cancel();
     _throttle?.cancel();
+    _seqTimer?.cancel();
+    _heartbeat?.cancel();
+    _autoScanTimer?.cancel();
     super.dispose();
   }
 }

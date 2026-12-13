@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../ble/ble_manager.dart';
+import '../models/light_group.dart';
 import '../theme.dart';
 import 'widgets/headlight_preview.dart';
 import 'widgets/section_card.dart';
@@ -44,7 +45,7 @@ class _ControlScreenState extends State<ControlScreen> {
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
             children: [
-              if (_ble.connectedCount >= 2) ...[
+              if (_ble.connectedCount >= 2 || _ble.groups.isNotEmpty) ...[
                 _deviceSelector(),
                 const SizedBox(height: 8),
               ],
@@ -75,40 +76,83 @@ class _ControlScreenState extends State<ControlScreen> {
   }
 
   // ── Device selector ────────────────────────────────────────────────────────
+  static String _shortName(String raw) {
+    final i = raw.indexOf('~');
+    return i >= 0 && i < raw.length - 1 ? raw.substring(i + 1) : raw;
+  }
+
   Widget _deviceSelector() {
     final devices = _ble.connected.values.toList();
-    final selectedId = _ble.targetDevice?.id ?? 'both';
-    return SegmentedButton<String>(
-      style: SegmentedButton.styleFrom(
-        backgroundColor: AppTheme.surfaceHigh,
-        selectedBackgroundColor: AppTheme.amber.withValues(alpha: 0.18),
-        selectedForegroundColor: AppTheme.amber,
-        foregroundColor: AppTheme.textPrimary,
-        side: const BorderSide(color: AppTheme.hairline),
-      ),
-      segments: [
-        const ButtonSegment(
-          value: 'both',
-          icon: Icon(Icons.merge, size: 16),
-          label: Text('Both'),
+    final target = _ble.targetDevice;
+    final group = _ble.targetGroup;
+
+    Widget chip({
+      required String label,
+      required bool selected,
+      required VoidCallback onTap,
+      IconData? icon,
+    }) =>
+        ChoiceChip(
+          avatar: icon == null
+              ? null
+              : Icon(icon,
+                  size: 16,
+                  color: selected ? AppTheme.amber : AppTheme.textMuted),
+          label: Text(label),
+          selected: selected,
+          showCheckmark: false,
+          selectedColor: AppTheme.amber.withValues(alpha: 0.18),
+          backgroundColor: AppTheme.surfaceHigh,
+          labelStyle: TextStyle(
+              color: selected ? AppTheme.amber : AppTheme.textPrimary),
+          side: const BorderSide(color: AppTheme.hairline),
+          onSelected: (_) => onTap(),
+        );
+
+    return Row(
+      children: [
+        Expanded(
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              chip(
+                label: 'All',
+                icon: Icons.merge,
+                selected: target == null && group == null,
+                onTap: () => _ble.setTarget(null),
+              ),
+              for (final g in _ble.groups)
+                chip(
+                  label: g.name,
+                  icon: Icons.link,
+                  selected: group?.id == g.id,
+                  onTap: () => _ble.setTargetGroup(g),
+                ),
+              for (final d in devices)
+                chip(
+                  label: _shortName(d.name),
+                  selected: target?.id == d.id,
+                  onTap: () => _ble.setTarget(d),
+                ),
+            ],
+          ),
         ),
-        ...devices.map((d) {
-          final raw = d.name;
-          final tildeIdx = raw.indexOf('~');
-          final label = tildeIdx >= 0 && tildeIdx < raw.length - 1
-              ? raw.substring(tildeIdx + 1)
-              : raw;
-          return ButtonSegment(
-            value: d.id,
-            label: Text(label),
-          );
-        }),
+        IconButton(
+          tooltip: 'Groups',
+          icon: const Icon(Icons.link, color: AppTheme.amber),
+          onPressed: _openGroupManager,
+        ),
       ],
-      selected: {selectedId},
-      onSelectionChanged: (sel) {
-        final id = sel.first;
-        _ble.setTarget(id == 'both' ? null : _ble.connected[id]);
-      },
+    );
+  }
+
+  void _openGroupManager() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      isScrollControlled: true,
+      builder: (_) => const _GroupManagerSheet(),
     );
   }
 
@@ -612,4 +656,145 @@ class _BlendChipData {
   const _BlendChipData(this.label, this.amber);
   final String label;
   final int amber;
+}
+
+
+// ── Group manager ────────────────────────────────────────────────────────────
+
+class _GroupManagerSheet extends StatelessWidget {
+  const _GroupManagerSheet();
+
+  @override
+  Widget build(BuildContext context) {
+    final ble = BleManager.instance;
+    return SafeArea(
+      child: ListenableBuilder(
+        listenable: ble,
+        builder: (context, _) => Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Groups',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              const Text(
+                'Pair two lights so they share the same settings. '
+                'Pick a group on the control screen to drive both at once.',
+                style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              if (ble.groups.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 16),
+                  child: Text('No groups yet.',
+                      style: TextStyle(color: AppTheme.textMuted)),
+                ),
+              for (final g in ble.groups)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.link, color: AppTheme.amber),
+                  title: Text(g.name),
+                  subtitle: Text(
+                    g.deviceIds.map(_nameOf).join(' + '),
+                    style: const TextStyle(
+                        color: AppTheme.textMuted, fontSize: 12),
+                  ),
+                  onTap: () => _edit(context, g),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline,
+                        color: AppTheme.danger),
+                    onPressed: () => ble.deleteGroup(g),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                    backgroundColor: AppTheme.surfaceHigh),
+                onPressed: () => _edit(context, null),
+                icon: const Icon(Icons.add, color: AppTheme.amber),
+                label: const Text('New group',
+                    style: TextStyle(color: AppTheme.amber)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  static String _nameOf(String id) {
+    final c = BleManager.instance.connected[id];
+    return c != null ? _ControlScreenState._shortName(c.name) : id;
+  }
+
+  Future<void> _edit(BuildContext context, LightGroup? group) async {
+    final ble = BleManager.instance;
+    // Offer every light we know about: connected now or saved before.
+    final ids = <String>{...ble.connected.keys, ...ble.savedDeviceIds};
+    final name = TextEditingController(
+        text: group?.name ?? 'Group ${ble.groups.length + 1}');
+    final picked = <String>{...?group?.deviceIds};
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          backgroundColor: AppTheme.surface,
+          title: Text(group == null ? 'New group' : 'Edit group'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: name,
+                decoration: const InputDecoration(labelText: 'Name'),
+              ),
+              const SizedBox(height: 8),
+              for (final id in ids)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  activeColor: AppTheme.amber,
+                  title: Text(_nameOf(id)),
+                  value: picked.contains(id),
+                  onChanged: (v) => setState(() {
+                    if (v == true) {
+                      if (picked.length < LightGroup.maxMembers) picked.add(id);
+                    } else {
+                      picked.remove(id);
+                    }
+                  }),
+                ),
+              if (ids.length < 2)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text('Connect at least two lights first.',
+                      style: TextStyle(color: AppTheme.textMuted)),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel')),
+            TextButton(
+              onPressed: picked.length == LightGroup.maxMembers
+                  ? () => Navigator.pop(ctx, true)
+                  : null,
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      final n = name.text.trim();
+      await ble.saveGroup(
+        id: group?.id,
+        name: n.isEmpty ? 'Group' : n,
+        deviceIds: picked.toList(),
+      );
+    }
+    name.dispose();
+  }
 }
